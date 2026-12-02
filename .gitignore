@@ -1,0 +1,21 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+coverage/
+
+*.tsbuildinfo
+
+# local E2E harness output
+.local-e2e/
+# Python bytecode (tools/usage wrappers)
+__pycache__/
+*.py[cod]
+
+# local D1 dumps (scripts/db-backup.sh)
+backups/

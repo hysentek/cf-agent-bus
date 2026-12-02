@@ -1,0 +1,15 @@
+{
+  "name": "hysen-agent-bus",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "packageManager": "pnpm@10.34.9",
+  "scripts": {
+    "dev": "pnpm --filter @hysen/dashboard build && pnpm --filter @hysen/worker dev",
+    "build": "pnpm --filter @hysen/dashboard build && pnpm --filter @hysen/worker build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm --filter @hysen/worker test && node scripts/check-ui-language.mjs && node scripts/check-api-paths.mjs && pnpm --filter @hysen/dashboard test && node --test tools/usage/*.test.mjs",
+    "deploy": "pnpm --filter @hysen/dashboard build && pnpm --filter @hysen/worker db:migrate:remote && pnpm --filter @hysen/worker run deploy",
+    "db:backup:remote": "./scripts/db-backup.sh"
+  }
+}

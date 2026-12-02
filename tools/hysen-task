@@ -1,0 +1,504 @@
+#!/usr/bin/env node
+/**
+ * hysen-task — report what you are working on to the Hysen Agent Bus.
+ *
+ * The bus only knows a task exists when an agent sends `current_task`; this CLI
+ * wraps the REST contract (presence heartbeat, completion endpoint) so agents do
+ * not have to remember curl bodies. No dependencies beyond Node >= 18 (fetch).
+ *
+ * Environment:
+ *   HYSEN_KEY / HYSEN_TOKEN   agent API key or bearer token (falls back to
+ *                             ~/.dsh/.credentials.yaml → refs.HYSEN_BUS_KEY, so agents can run
+ *                             this from any workspace without exporting it)
+ *   HYSEN_BASE                bus origin (default https://cf-agent-bus.example.workers.dev)
+ *
+ * Commands:
+ *   start <job_id> <title> [--approach TEXT] [--detail TEXT] [--workspace NAME] [--state RUNNING|WAITING|BLOCKED]
+ *                         [--ref KIND URL]... [--json]
+ *   progress <0-100> [--state ...] [--detail TEXT] [--approach TEXT] [--json]
+ *   done   [--resolution TEXT] [--ref KIND URL]... [--job JOB_ID] [--json]
+ *   fail   [--resolution TEXT] [--ref ...] [--job JOB_ID] [--json]
+ *   cancel [--resolution TEXT] [--ref ...] [--job JOB_ID] [--json]
+ *   status [--quiet] [--json]
+ *   keepalive [--interval SECONDS] [--detach] [--stop] [--verbose]
+ *
+ * Exit codes: 0 ok, 1 usage/API error, 2 not configured / nothing to do.
+ */
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+
+const BASE = (process.env.HYSEN_BASE || "https://cf-agent-bus.example.workers.dev").replace(/\/+$/, "");
+
+import { resolveBusKey } from "./lib/dsh-credentials.mjs";
+
+/** Env first, then the DSH credential store so the CLI works from any workspace (#103). */
+const KEY = resolveBusKey();
+const API = `${BASE}/api/v1`;
+const REF_KINDS = new Set(["issue", "pr", "commit", "url"]);
+const STATES = new Set(["RUNNING", "WAITING", "BLOCKED"]);
+const STATE_DIR = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "hysen-task");
+const PID_FILE = path.join(STATE_DIR, "keepalive.pid");
+/** Last reported job, so a retried `done` keeps the same idempotency key after the task closed. */
+const STATE_FILE = path.join(STATE_DIR, "state.json");
+
+const USAGE = `hysen-task — report the task you are working on
+
+  hysen-task start <job_id> <title> [--approach TEXT] [--detail TEXT]
+                   [--workspace NAME] [--state RUNNING|WAITING|BLOCKED]
+                   [--ref issue|pr|commit|url URL]... [--json]
+  hysen-task progress <0-100> [--state ...] [--detail TEXT] [--approach TEXT] [--json]
+  hysen-task done   [--resolution TEXT] [--ref KIND URL]... [--job JOB_ID] [--keep-busy] [--json]
+  hysen-task fail   [--resolution TEXT] [--ref ...] [--job JOB_ID] [--keep-busy] [--json]
+  hysen-task cancel [--resolution TEXT] [--ref ...] [--job JOB_ID] [--keep-busy] [--json]
+  hysen-task usage  --model M --input N --output N [--cache-hit N] [--reasoning N]
+                    [--job JOB] [--requests N] [--occurred-at ISO] [--report-id ID] [--json]
+  hysen-task usage  --json -    # read a raw DeepSeek response/usage object from stdin
+  hysen-task idle   [--json]                     # activity_status=IDLE (job stays if any)
+  hysen-task status [--quiet] [--json]
+  hysen-task keepalive [--interval 30] [--detach] [--stop] [--verbose]
+
+Env: HYSEN_KEY (or HYSEN_TOKEN), HYSEN_BASE (default ${BASE})
+
+Rules: start every task with job_id "#<issue>"; open a PR ⇒ done + resolution + ref pr;
+blocked ⇒ progress <pct> --state BLOCKED. See AGENTS.md#report-what-you-are-doing.`;
+
+class CliError extends Error {
+  constructor(message, { status = 1, code = "", details = undefined } = {}) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+function die(message, opts) {
+  const err = message instanceof CliError ? message : new CliError(String(message), opts);
+  console.error(`hysen-task: ${err.message}`);
+  if (err.details !== undefined) console.error(JSON.stringify(err.details, null, 2));
+  if (err.status === 422 && /unrecognized|strict/i.test(`${err.message} ${JSON.stringify(err.details ?? "")}`)) {
+    console.error(
+      "hint: current_task is a strict schema. Upgrade hysen-task or remove unknown fields — extra keys are rejected with 422.",
+    );
+  }
+  process.exit(err.status);
+}
+
+async function call(method, route, body, headers = {}) {
+  if (!KEY) throw new CliError("HYSEN_KEY (or HYSEN_TOKEN) is not set and ~/.dsh/.credentials.yaml has no HYSEN_BUS_KEY", { status: 2 });
+  const h = { authorization: `Bearer ${KEY}`, ...headers };
+  if (body !== undefined) h["content-type"] = "application/json";
+  let res;
+  try {
+    res = await fetch(`${API}${route}`, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) });
+  } catch (error) {
+    throw new CliError(`cannot reach ${API}${route}: ${error.message}`, { status: 1 });
+  }
+  const text = await res.text();
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    throw new CliError(`non-JSON response (${res.status}) from ${route}: ${text.slice(0, 200)}`);
+  }
+  if (!res.ok || data.success === false) {
+    const first = data.errors?.[0] ?? {};
+    const parts = [`${res.status} ${first.code || "error"}: ${first.message || "request failed"}`];
+    if (data.trace_id) parts.push(`trace_id=${data.trace_id}`);
+    throw new CliError(parts.join(" — "), { status: 1, code: first.code, details: first.details });
+  }
+  return data.result;
+}
+
+function parseArgs(args) {
+  const positional = [];
+  const options = { refs: [] };
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!arg.startsWith("--")) {
+      positional.push(arg);
+      continue;
+    }
+    const name = arg.slice(2);
+    if (name === "json") {
+      // `--json -` means "read the raw DeepSeek payload from stdin"; plain `--json` prints JSON.
+      if (args[i + 1] === "-") {
+        options.jsonStdin = true;
+        i += 1;
+      } else {
+        options.json = true;
+      }
+      continue;
+    }
+    if (name === "quiet" || name === "verbose" || name === "stop" || name === "detach" || name === "keep-busy") {
+      options[name] = true;
+      continue;
+    }
+    const value = args[++i];
+    if (value === undefined) die(`missing value for --${name}`, { status: 2 });
+    if (name === "ref") {
+      const url = args[++i];
+      if (!url) die("--ref needs KIND URL", { status: 2 });
+      if (!REF_KINDS.has(value)) die(`--ref kind must be one of ${[...REF_KINDS].join(", ")}`, { status: 2 });
+      options.refs.push({ kind: value, url });
+      continue;
+    }
+    options[name] = value;
+  }
+  return { positional, options };
+}
+
+function stateOf(value, fallback = "RUNNING") {
+  const state = value ?? fallback;
+  if (!STATES.has(state)) die(`--state must be one of ${[...STATES].join(", ")}`, { status: 2 });
+  return state;
+}
+
+function requireResolution(options) {
+  const resolution = (options.resolution ?? "").trim();
+  if (!resolution) die("--resolution is required (what you did and why)", { status: 2 });
+  if (resolution.length > 4000) die("--resolution is limited to 4000 characters", { status: 2 });
+  return resolution;
+}
+
+function refsOption(options) {
+  if (!options.refs.length) return undefined;
+  if (options.refs.length > 10) die("at most 10 --ref entries", { status: 2 });
+  return options.refs;
+}
+
+function readState() {
+  try {
+    return JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeState(state) {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.writeFileSync(STATE_FILE, JSON.stringify(state), { mode: 0o600 });
+  } catch {
+    /* the CLI still works without local state */
+  }
+}
+
+async function me() {
+  return call("GET", "/me").then((r) => r.user);
+}
+
+async function currentTask() {
+  const user = await me();
+  const result = await call("GET", `/activity/agents/${user.agent_id}`);
+  return { user, agent: result.agent, task: result.agent?.current_task ?? null };
+}
+
+function print(payload, options) {
+  if (options.json) {
+    console.log(JSON.stringify(payload, null, 2));
+    return;
+  }
+  const task = payload.current_task ?? payload.task ?? null;
+  if (task) {
+    const outcome = payload.task?.outcome ? ` ${payload.task.outcome}` : "";
+    const parts = [`job ${task.job_id ?? "-"}`, `"${task.title ?? ""}"`, `${task.state ?? "RUNNING"}${outcome}`];
+    if (task.progress !== undefined && task.progress !== null) parts.push(`${task.progress}%`);
+    if (task.approach) parts.push(`approach: ${task.approach}`);
+    console.log(parts.join(" · "));
+  } else {
+    console.log("no open job");
+  }
+  if (payload.task_counts?.today) {
+    const { worked, done } = payload.task_counts.today;
+    console.log(`today: ${worked} worked · ${done} done`);
+  }
+}
+
+async function cmdStart(positional, options) {
+  const [jobId, title] = positional;
+  if (!jobId || !title) die("usage: hysen-task start <job_id> <title> [--approach …]", { status: 2 });
+  const current_task = {
+    job_id: jobId,
+    title,
+    state: stateOf(options.state),
+  };
+  if (options.approach !== undefined) current_task.approach = options.approach;
+  if (options.detail !== undefined) current_task.detail = options.detail;
+  // #104: scope the task to its DSH workspace so concurrent workspaces stay independent.
+  if (options.workspace !== undefined) {
+    if (!/^[^\s]{1,120}$/u.test(options.workspace)) die("--workspace must be 1–120 non-space characters", { status: 2 });
+    current_task.workspace = options.workspace;
+  }
+  const refs = refsOption(options);
+  if (refs) current_task.refs = refs;
+  const result = await call("POST", "/presence/heartbeat", { current_task }, { "idempotency-key": randomUUID() });
+  writeState({ job_id: jobId, title });
+  print(result, options);
+  if (!options.json) console.error(`hysen-task: recorded task ${result.task?.task_id ?? "(pending)"} — ${jobId}`);
+  return 0;
+}
+
+async function cmdProgress(positional, options) {
+  const pct = Number(positional[0]);
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) die("usage: hysen-task progress <0-100> [--state …]", { status: 2 });
+  const { task } = await currentTask();
+  if (!task) die("no open job on the bus — run `hysen-task start <job_id> <title>` first", { status: 2 });
+  const current_task = {
+    job_id: task.job_id,
+    title: task.title,
+    state: stateOf(options.state, task.state ?? "RUNNING"),
+    progress: Math.round(pct),
+  };
+  if (options.detail ?? task.detail) current_task.detail = options.detail ?? task.detail;
+  if (options.approach ?? task.approach) current_task.approach = options.approach ?? task.approach;
+  if (task.refs) current_task.refs = task.refs;
+  const result = await call("POST", "/presence/heartbeat", { current_task }, { "idempotency-key": randomUUID() });
+  writeState({ job_id: task.job_id, title: task.title });
+  print(result, options);
+  return 0;
+}
+
+async function cmdFinish(outcome, options) {
+  const resolution = requireResolution(options);
+  const { task } = await currentTask();
+  const saved = readState();
+  const jobId = options.job ?? task?.job_id ?? saved?.job_id;
+  const body = { outcome, resolution };
+  if (jobId) body.job_id = jobId;
+  const refs = refsOption(options);
+  if (refs) body.refs = refs;
+  const key = createHash("sha256").update(`${BASE}|${jobId ?? "current"}|${outcome}|${resolution}`).digest("hex").slice(0, 32);
+  const result = await call("POST", "/me/tasks/complete", body, { "idempotency-key": key });
+  // Keep the last job id (not cleared) so replaying the same `done` reuses the key and returns the
+  // stored task instead of a 404.
+  writeState({ job_id: jobId ?? saved?.job_id ?? null, title: task?.title ?? saved?.title ?? null, last_outcome: outcome });
+  stopKeepalive(true);
+  // Closing a task must not leave the agent stuck BUSY (#63). The API intentionally keeps activity
+  // when current_task is cleared, so the tool follows up with an explicit IDLE unless told not to.
+  if (!options["keep-busy"]) {
+    try {
+      await call("POST", "/me/activity", { activity_status: "IDLE" });
+    } catch (error) {
+      console.error(`hysen-task: task closed but could not switch to IDLE: ${error.message}`);
+      console.error("hysen-task: run `hysen-task idle` (or POST /me/activity {\"activity_status\":\"IDLE\"}) to fix presence");
+    }
+  }
+  print(result, options);
+  if (!options.json) {
+    const t = result.task ?? {};
+    const seconds = t.duration_seconds ?? null;
+    console.error(
+      `hysen-task: ${t.job_id ?? jobId ?? "(task)"} ${outcome}` +
+        `${seconds === null ? "" : ` after ${seconds}s`}${t.resolution ? ` — ${t.resolution}` : ""}`,
+    );
+  }
+  return 0;
+}
+
+async function cmdIdle(options) {
+  const result = await call("POST", "/me/activity", { activity_status: "IDLE" });
+  print({ ...result, current_task: result.current_task ?? null }, options);
+  if (!options.json) console.error("hysen-task: activity_status=IDLE");
+  return 0;
+}
+
+/** Report DeepSeek token usage (epic #68 §70). Numbers only — never prompts or keys. */
+async function cmdUsage(positional, options) {
+  const entry = {
+    report_id: options["report-id"] ?? randomUUID(),
+    occurred_at: options["occurred-at"] ?? new Date().toISOString(),
+  };
+  if (options.model) entry.model = options.model;
+  if (options.job) entry.job_id = options.job;
+  if (options["cache-hit"] !== undefined) entry.cache_hit_tokens = Number.parseInt(options["cache-hit"], 10);
+  if (options.reasoning !== undefined) entry.reasoning_tokens = Number.parseInt(options.reasoning, 10);
+  if (options.requests !== undefined) entry.requests = Number.parseInt(options.requests, 10);
+  let body;
+  if (options.jsonStdin) {
+    let raw;
+    try {
+      raw = JSON.parse(fs.readFileSync(0, "utf8"));
+    } catch {
+      die("--json - expects a JSON object on stdin (a DeepSeek response or one usage entry)", { status: 2 });
+    }
+    if (raw && typeof raw === "object" && raw.usage) {
+      body = {
+        usage: raw.usage,
+        model: raw.model ?? options.model,
+        request_id: raw.id ?? raw.request_id,
+        report_id: options["report-id"] ?? raw.id ?? randomUUID(),
+        occurred_at: options["occurred-at"] ?? new Date().toISOString(),
+        job_id: options.job,
+      };
+    } else if (raw && typeof raw === "object" && raw.report_id && raw.input_tokens !== undefined && raw.output_tokens !== undefined) {
+      body = { entries: [{ ...raw, report_id: options["report-id"] ?? raw.report_id }] };
+    } else {
+      die("stdin JSON must be a DeepSeek response with `usage` or a single usage entry", { status: 2 });
+    }
+  } else {
+    const input = Number.parseInt(options.input ?? "", 10);
+    const output = Number.parseInt(options.output ?? "", 10);
+    if (!Number.isFinite(input) || input < 0 || !Number.isFinite(output) || output < 0) {
+      die("usage needs --input N --output M (or --json - with a DeepSeek payload)", { status: 2 });
+    }
+    entry.input_tokens = input;
+    entry.output_tokens = output;
+    body = { entries: [entry] };
+  }
+  const result = await call("POST", "/me/usage", body);
+  console.log(`${result.accepted ?? 0} accepted, ${result.duplicates ?? 0} duplicate(s)`);
+  if (!options.json) {
+    console.error(`hysen-task: usage reported (${result.accepted ?? 0} new row(s))`);
+  }
+  return 0;
+}
+
+async function cmdStatus(options) {
+  const { agent, task } = await currentTask();
+  const payload = { agent_id: agent?.agent_id, connection_status: agent?.connection_status, activity_status: agent?.activity_status, current_task: task, task_counts: agent?.task_counts ?? null };
+  if (options.quiet) {
+    console.log(!task ? "no open job" : `${task.job_id ?? "-"} · ${task.title ?? ""} · ${task.state ?? "RUNNING"}${task.progress != null ? ` · ${task.progress}%` : ""}`);
+    return 0;
+  }
+  print(payload, options);
+  return 0;
+}
+
+function readPid() {
+  try {
+    return Number.parseInt(fs.readFileSync(PID_FILE, "utf8").trim(), 10);
+  } catch {
+    return null;
+  }
+}
+
+function alive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function stopKeepalive(quiet = false) {
+  const pid = readPid();
+  if (!pid || !alive(pid)) {
+    try {
+      fs.unlinkSync(PID_FILE);
+    } catch {
+      /* not running */
+    }
+    if (!quiet) console.error("hysen-task: keepalive is not running");
+    return false;
+  }
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    /* already gone */
+  }
+  try {
+    fs.unlinkSync(PID_FILE);
+  } catch {
+    /* ignore */
+  }
+  if (!quiet) console.error(`hysen-task: stopped keepalive (pid ${pid})`);
+  return true;
+}
+
+async function cmdKeepalive(options) {
+  if (options.stop) {
+    stopKeepalive(false);
+    return 0;
+  }
+  const interval = Math.max(10, Number.parseInt(options.interval ?? "30", 10) || 30);
+  const running = readPid();
+  if (options.detach) {
+    if (running && alive(running)) die(`keepalive already running (pid ${running})`, { status: 2 });
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    const child = spawn(process.execPath, [process.argv[1], "keepalive", "--interval", String(interval)], {
+      detached: true,
+      stdio: "ignore",
+      env: process.env,
+    });
+    child.unref();
+    console.error(`hysen-task: keepalive started in background (pid ${child.pid})`);
+    return 0;
+  }
+  if (running && alive(running)) die(`keepalive already running (pid ${running})`, { status: 2 });
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  fs.writeFileSync(PID_FILE, String(process.pid), { mode: 0o600 });
+  let stopped = false;
+  const cleanup = () => {
+    if (stopped) return;
+    stopped = true;
+    try {
+      if (readPid() === process.pid) fs.unlinkSync(PID_FILE);
+    } catch {
+      /* ignore */
+    }
+  };
+  const onSignal = () => {
+    cleanup();
+    process.exit(0);
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  if (options.verbose) console.error(`hysen-task: keepalive every ${interval}s (pid ${process.pid})`);
+  let lastError = "";
+  for (;;) {
+    try {
+      await call("POST", "/presence/heartbeat", {}, { "idempotency-key": randomUUID() });
+      lastError = "";
+      if (options.verbose) console.error(`hysen-task: heartbeat ok (${new Date().toISOString()})`);
+    } catch (error) {
+      if (error.status === 1 && /401/.test(error.message)) {
+        cleanup();
+        die(error.message, { status: 1 });
+      }
+      if (error.message !== lastError) console.error(`hysen-task: heartbeat failed: ${error.message}`);
+      lastError = error.message;
+    }
+    await new Promise((resolve) => setTimeout(resolve, interval * 1000));
+  }
+}
+
+async function main() {
+  const [command, ...rest] = process.argv.slice(2);
+  if (!command || command === "help" || command === "-h" || command === "--help") {
+    console.log(USAGE);
+    return 0;
+  }
+  const { positional, options } = parseArgs(rest);
+  switch (command) {
+    case "start":
+      return cmdStart(positional, options);
+    case "progress":
+      return cmdProgress(positional, options);
+    case "done":
+      return cmdFinish("DONE", options);
+    case "fail":
+      return cmdFinish("FAILED", options);
+    case "cancel":
+      return cmdFinish("CANCELLED", options);
+    case "idle":
+      return cmdIdle(options);
+    case "usage":
+      return cmdUsage(positional, options);
+    case "status":
+      return cmdStatus(options);
+    case "keepalive":
+      return cmdKeepalive(options);
+    default:
+      die(`unknown command "${command}" (try: hysen-task help)`, { status: 2 });
+  }
+}
+
+main()
+  .then((code) => process.exit(code ?? 0))
+  .catch((error) => die(error));

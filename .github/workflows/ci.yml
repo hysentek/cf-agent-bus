@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: typecheck · unit · local e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Unit tests
+        run: pnpm test
+
+      # The harness owns the rest: pnpm build → local D1 migrations →
+      # `wrangler dev --local` with OTP_DEBUG=true **inside that process only** →
+      # tests/e2e-smoke.sh → tests/e2e/*.sh. It refuses any non-loopback BASE,
+      # so this job never touches a deployed worker and needs no secrets.
+      - name: Local E2E harness
+        run: ./tests/local-e2e.sh
+
+      - name: Upload harness logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-e2e-logs
+          path: .local-e2e/
+          if-no-files-found: ignore

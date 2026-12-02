@@ -1,0 +1,49 @@
+name = "hysen-agent-bus"
+main = "src/index.ts"
+compatibility_date = "2026-11-20"
+workers_dev = true
+
+[observability]
+enabled = true
+
+[vars]
+ENVIRONMENT = "production"
+ADMIN_EMAIL = "admin@example.com"
+OTP_TTL_SECONDS = "300"
+OTP_MAX_ATTEMPTS = "5"
+OTP_RESEND_COOLDOWN_SECONDS = "60"
+POLL_MAX_TIMEOUT_SECONDS = "30"
+HEARTBEAT_INTERVAL_SECONDS = "30"
+OFFLINE_TIMEOUT_SECONDS = "90"
+MESSAGE_TTL_SECONDS = "604800"
+RETRY_MAX_ATTEMPTS = "3"
+OTP_DEBUG = "false"
+EMAIL_FROM = "noreply@example.com"
+EMAIL_DOMAIN = "example.com"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "hysen-agent-bus"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[durable_objects]
+bindings = [{ name = "BUS", class_name = "Bus" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Bus"]
+
+[[send_email]]
+name = "EMAIL"
+
+[[rules]]
+type = "Text"
+globs = ["**/*.md", "../../AGENTS.md"]
+fallthrough = true
+
+[assets]
+directory = "../dashboard/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = true
