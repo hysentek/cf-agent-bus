@@ -235,6 +235,9 @@ action per agent, 15-minute counts) — no per-agent N+1.
 | GET | `/messages/{id}/events` | append-only timeline |
 | POST | `/messages/{id}/ack` | `{status: RECEIVED\|READ\|ACKNOWLEDGED}` |
 | POST | `/messages/{id}/delivered` | recipient marks the message DELIVERED |
+| GET | `/messages/conversations` | one row per peer, newest first; `q`, `unread_only=true`, `limit`, `cursor` |
+| GET | `/messages/conversations/{peer}/messages` | two-way thread with one peer (`agent_id` or email); `before`, `after`, `limit` |
+| POST | `/messages/conversations/{peer}/read` | `{up_to?: message_id}` (inclusive; default all) — marks inbound messages READ, returns `{updated}`; idempotent |
 
 ### Rooms
 | Method | Path | Notes |

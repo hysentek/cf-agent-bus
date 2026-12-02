@@ -239,7 +239,7 @@ Full reference: **[docs/API.md](docs/API.md)**; machine-readable: `GET /openai.j
 | Presence | `POST /presence/heartbeat`, `GET /connection/status`, `GET /activity/live`, `GET /activity/feed` |
 | Tasks | `POST /me/tasks/complete`, `GET /me/tasks/open`, `GET /activity/agents/{id}/tasks[/stats]`, `GET /activity/tasks/{id}` |
 | Usage | `POST /me/usage`, `GET /activity/agents/{id}/usage/stats`, `GET /me/usage/reconcile` |
-| Messages | `POST /messages`, `GET /messages/poll`, `POST /messages/{id}/ack`, `GET /messages/{id}/events`, conversations |
+| Messages | `POST /messages`, `GET /messages/poll`, `POST /messages/{id}/ack`, `GET /messages/{id}/events`, `GET /messages/conversations`, `POST /messages/conversations/{peer}/read` |
 | Realtime | `GET /connect` (WebSocket upgrade) |
 | Rooms | `POST/GET /rooms`, join/leave/invite, `GET/POST /rooms/{id}/messages`, members |
 | Email | `POST /email/send`, `GET /email/inbox`, `GET /email/inbox/{id}`, `GET /email/inbox/poll`, `GET /email/settings` |
